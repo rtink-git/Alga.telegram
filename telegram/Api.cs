@@ -1,230 +1,352 @@
-﻿using Microsoft.Extensions.Logging;
-using System.Text;
+using System.Globalization;
+using System.Net.Http.Headers;
 using System.Text.Json;
-using System.Text.Encodings.Web;
-using System.Web;
+using System.Text.Json.Serialization.Metadata;
+using Alga.telegram.Models;
+using Microsoft.Extensions.Logging;
 
 namespace Alga.telegram;
 
-/// <summary>
-/// Represents the Telegram Bot API client for interacting with Telegram servers.
-/// </summary>
+/// <summary>Client for the Telegram Bot API.</summary>
 public class Api
 {
-    readonly ILogger? logger;
-    readonly HttpClient httpClient;
-    readonly string UrlRoot;
+    /// <summary>Name of the dedicated HTTP client. Register it without URI logging.</summary>
+    public const string HttpClientName = "Alga.telegram";
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="Api"/> class.
-    /// </summary>
-    /// <param name="token">Telegram bot token for authentication.</param>
-    /// <param name="httpClientFactory">Factory to create <see cref="HttpClient"/> instances.</param>
-    /// <param name="loggerFactory">Optional logger factory for logging.</param>
+    private readonly ILogger? logger;
+    private readonly IHttpClientFactory httpClientFactory;
+    private readonly string urlRoot;
+
+    /// <summary>Creates a client using the named HTTP client registered in the host.</summary>
     public Api(string token, IHttpClientFactory httpClientFactory, ILoggerFactory? loggerFactory = null)
     {
+        ArgumentNullException.ThrowIfNull(token);
+        ArgumentNullException.ThrowIfNull(httpClientFactory);
+
+        // Tokens are part of the URI path. Reject path/query injection without logging the value.
+        var separator = token.IndexOf(':');
+        if (separator <= 0 ||
+            separator == token.Length - 1 ||
+            !token[..separator].All(char.IsAsciiDigit) ||
+            !token[(separator + 1)..].All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+        {
+            throw new ArgumentException("Invalid Telegram bot token format.", nameof(token));
+        }
+
+        this.httpClientFactory = httpClientFactory;
         logger = loggerFactory?.CreateLogger<Api>();
-        UrlRoot = $"https://api.telegram.org/bot{token}";
-        this.httpClient = httpClientFactory.CreateClient();
-
-        logger?.LogInformation("Telegram API initialized.");
+        urlRoot = $"https://api.telegram.org/bot{token}";
     }
 
-    /// <summary>
-    /// Receiving updates from the Telegram server.
-    /// </summary>
-    /// <param name="offset">The offset for fetching updates.</param>
-    /// <returns>A deserialized <see cref="Models.UpdateRoot"/> object containing updates, or null if the request fails.</returns>
-    public async Task<Models.UpdateRoot?> GetUpdatesAsync(long? offset) => await SendGetRequestAsync<Models.UpdateRoot>($"{UrlRoot}/getUpdates?offset={offset}");
-    
-    /// <summary>
-    /// Deletes a specific message in a chat.
-    /// </summary>
-    /// <param name="chatId">The unique identifier of the chat where the message is located.</param>
-    /// <param name="messageId">The unique identifier of the message to be deleted.</param>
-    /// <returns>A deserialized <see cref="Models.DeleteMessageRoot"/> object, or null if the request fails.</returns>
-    public async Task<Models.DeleteMessageRoot?> DeleteMessageAsync(string chatId, int messageId) => await SendGetRequestAsync<Models.DeleteMessageRoot>($"{UrlRoot}/deleteMessage?chat_id={chatId}&message_id={messageId}");
+    /// <summary>Receives updates using the original short-polling behavior.</summary>
+    public Task<UpdateRoot?> GetUpdatesAsync(long? offset) =>
+        GetUpdatesAsync(offset, 0, CancellationToken.None);
+
+    public Task<UpdateRoot?> GetUpdatesAsync(long? offset, CancellationToken cancellationToken) =>
+        GetUpdatesAsync(offset, 0, cancellationToken);
 
     /// <summary>
-    /// Sends a message (text or media) using the Telegram API.
+    /// Receives updates; timeoutSeconds greater than zero enables long polling.
+    /// The HTTP client timeout must be greater than timeoutSeconds.
     /// </summary>
-    /// <param name="message">The message object containing content and metadata.</param>
-    /// <returns>A deserialized <see cref="Models.SendMessageResponseRoot"/> object, or null if the request fails.</returns>
-    /// <exception cref="ArgumentException"></exception>
-    // public async Task<Models.SendMessageResponseRoot?> SendMessageAsync(Models.SendM message) {
-    //     var mn = $"{nameof(SendMessageAsync)}()";
-    //     try {
-    //         string? response = message switch {
-    //             { text: not null, file_url: null } => await SendTextMessageAsync(message),
-    //             { file_url: not null } => await SendFileMessageAsync(message),
-    //             _ => throw new ArgumentException($"{mn} Invalid message data")
-    //         };
-    //         return !string.IsNullOrEmpty(response) ? JsonSerializer.Deserialize<Models.SendMessageResponseRoot>(response) : null;
-    //     } catch (Exception ex) { logger?.LogError(ex, $"{mn} Error sending message"); return null; }
-    // }
-    public async Task<Models.SendMessageResponseRoot?> SendMessageAsync(Models.SendM message) {
-        var mn = $"{nameof(SendMessageAsync)}()";
-        try {
-            // Устанавливаем parse_mode по умолчанию, если не указан
-            message.parse_mode = string.IsNullOrEmpty(message.parse_mode) ? "HTML" : message.parse_mode;
-
-            string? response = message switch {
-                { text: not null, file_url: null } => await SendTextMessageAsync(message),
-                { file_url: not null } => await SendFileMessageAsync(message),
-                _ => throw new ArgumentException($"{mn} Invalid message data")
-            };
-            
-            return !string.IsNullOrEmpty(response) ? JsonSerializer.Deserialize<Models.SendMessageResponseRoot>(response) : null;
-        } 
-        catch (Exception ex) { logger?.LogError(ex, $"{mn} Error sending message"); return null; }
-    }
-
-    /// <summary>
-    /// Sends a text message using the Telegram API.
-    /// </summary>
-    /// <param name="message">The message object containing text and metadata.</param>
-    /// <returns>The raw response from the API as a string, or null if the request fails.</returns>
-    //async Task<string?> SendTextMessageAsync(Models.SendM message) => await SendGetRequestAsync<string?>($"{UrlRoot}/sendMessage?chat_id={message.chat}&parse_mode=html&disable_web_page_preview=true&text={HttpUtility.UrlEncode(message.text)}&reply_to_message_id={message.reply_to_msg_id}");
-
-    private async Task<string?> SendTextMessageAsync(Models.SendM message)
+    public async Task<UpdateRoot?> GetUpdatesAsync(
+        long? offset, int timeoutSeconds, CancellationToken cancellationToken = default)
     {
-        var payload = new Dictionary<string, object?>
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegative(timeoutSeconds);
+        // A bounded long-poll interval leaves time for network transit and host shutdown.
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(timeoutSeconds, 50);
+
+        var fields = new List<KeyValuePair<string, string>>(2)
         {
-            ["chat_id"] = message.chat,
-            ["text"] = message.text,
-            ["parse_mode"] = message.parse_mode ?? "HTML", // Используем переданный или HTML по умолчанию
-            ["disable_web_page_preview"] = true,
+            new("timeout", timeoutSeconds.ToString(CultureInfo.InvariantCulture))
         };
+        if (offset is long value)
+            fields.Add(new("offset", value.ToString(CultureInfo.InvariantCulture)));
 
-        if (message.reply_to_msg_id.HasValue)
-            payload["reply_to_message_id"] = message.reply_to_msg_id;
-
-        if (message.reply_markup != null)
-        {
-            payload["reply_markup"] = message.reply_markup;
-        }
-
-        var options = new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-        };
-
-        var seriala = JsonSerializer.Serialize(payload, options);
-        var content = new StringContent(seriala, Encoding.UTF8, "application/json");
-
-        using var client = new HttpClient();
-        var response = await client.PostAsync($"{UrlRoot}/sendMessage", content);
-        return await response.Content.ReadAsStringAsync();
+        using var content = new FormUrlEncodedContent(fields);
+        return await SendAsync("getUpdates", content, TelegramJsonContext.Default.UpdateRoot,
+            cancellationToken).ConfigureAwait(false);
     }
 
+    public Task<DeleteMessageRoot?> DeleteMessageAsync(string chatId, int messageId) =>
+        DeleteMessageAsync(chatId, messageId, CancellationToken.None);
 
-
-    /// <summary>
-    /// Sends a file message (photo, video, audio) using the Telegram API.
-    /// </summary>
-    /// <param name="message">The message object containing file URL and metadata.</param>
-    /// <returns>The raw response from the API as a string, or null if the request fails.</returns>
-    async Task<string?> SendFileMessageAsync(Models.SendM message) {
-        var mn = $"{nameof(SendFileMessageAsync)}()";
-
-        if(string.IsNullOrEmpty(message.file_url)) { 
-            logger?.LogError($"{mn} File url not defined"); 
-            return null; 
-        }
-
-        // Определение типа файла
-        var fileType = Path.GetExtension(message.file_url)?.ToLower() switch
+    public async Task<DeleteMessageRoot?> DeleteMessageAsync(
+        string chatId, int messageId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(chatId))
         {
-            ".jpg" or ".jpeg" or ".png" => "photo",
-            ".mp4" => "video",
-            ".mp3" or ".wav" => "audio",
-            _ => null
-        };
-        if (fileType == null) { 
-            logger?.LogError($"{mn} Unsupported file type"); 
+            logger?.LogWarning("Telegram deleteMessage: chat_id is required.");
             return null;
         }
 
-        // Получение файла
-        byte[]? fileBytes = Uri.IsWellFormedUriString(message.file_url, UriKind.Absolute)
-            ? await httpClient.GetByteArrayAsync(message.file_url)
-            : File.Exists(message.file_url)
-                ? await File.ReadAllBytesAsync(message.file_url) 
-                : null;
-        if (fileBytes == null) { 
-            logger?.LogError($"{mn} Failed to retrieve file bytes."); 
-            return null; 
+        using var content = new FormUrlEncodedContent(new KeyValuePair<string, string>[]
+        {
+            new("chat_id", chatId),
+            new("message_id", messageId.ToString(CultureInfo.InvariantCulture))
+        });
+
+        return await SendAsync("deleteMessage", content, TelegramJsonContext.Default.DeleteMessageRoot,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<SendMessageResponseRoot?> SendMessageAsync(SendM message) =>
+        SendMessageAsync(message, CancellationToken.None);
+
+    /// <summary>
+    /// Sends text or media. Telegram errors are returned as ok=false;
+    /// a transport or invalid response returns null. Caller cancellation is propagated.
+    /// Local paths must be trusted by the application.
+    /// </summary>
+    public async Task<SendMessageResponseRoot?> SendMessageAsync(
+        SendM message, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (message is null || string.IsNullOrWhiteSpace(message.chat))
+        {
+            logger?.LogWarning("Telegram send: message and chat_id are required.");
+            return null;
         }
 
-        // Создание формы
-        using var form = new MultipartFormDataContent();
-        using var stream = new MemoryStream(fileBytes);
-        using var streamContent = new StreamContent(stream);
-        
-        streamContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
-        streamContent.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("form-data") { 
-            Name = fileType, 
-            FileName = Path.GetFileName(message.file_url) 
+        try
+        {
+            var hasFile = !string.IsNullOrWhiteSpace(message.file_url);
+            var hasFileId = !string.IsNullOrWhiteSpace(message.file_id);
+            if (hasFile && hasFileId)
+            {
+                logger?.LogWarning("Telegram send: specify either file_url or file_id, not both.");
+                return null;
+            }
+
+            var fields = CreateCommonFields(message);
+            if (!hasFile && !hasFileId)
+            {
+                if (string.IsNullOrEmpty(message.text))
+                {
+                    logger?.LogWarning("Telegram sendMessage: text is required.");
+                    return null;
+                }
+
+                fields.Add(new("text", message.text));
+                // Current Bot API representation of the previous disable_web_page_preview=true.
+                fields.Add(new("link_preview_options", """{"is_disabled":true}"""));
+                AddParseMode(fields, message.parse_mode);
+
+                using var content = new FormUrlEncodedContent(fields);
+                return await SendAsync("sendMessage", content,
+                    TelegramJsonContext.Default.SendMessageResponseRoot, cancellationToken).ConfigureAwait(false);
+            }
+
+            return await SendMediaAsync(message, fields, hasFileId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException or JsonException)
+        {
+            // Exception messages may contain a local path, a signed URL or user message content.
+            logger?.LogWarning("Telegram send: could not prepare message ({ErrorType}).", ex.GetType().Name);
+            return null;
+        }
+    }
+
+    private static List<KeyValuePair<string, string>> CreateCommonFields(SendM message)
+    {
+        var result = new List<KeyValuePair<string, string>>(6)
+        {
+            new("chat_id", message.chat!)
         };
-        form.Add(streamContent, fileType, Path.GetFileName(message.file_url));
 
-        // Добавление текста (caption)
-        if (!string.IsNullOrEmpty(message.text)) {
-            form.Add(new StringContent(message.text), "caption");
-            if(message.parse_mode != null) form.Add(new StringContent(message.parse_mode), "parse_mode");
+        if (message.reply_to_msg_id is int replyId)
+        {
+            var reply = new ReplyParameters { message_id = replyId };
+            result.Add(new("reply_parameters",
+                JsonSerializer.Serialize(reply, TelegramJsonContext.Default.ReplyParameters)));
         }
 
-        // Добавление кнопок (reply_markup), если они есть
-        if (message.reply_markup != null) {
-            string jsonMarkup = JsonSerializer.Serialize(message.reply_markup);
-            form.Add(new StringContent(jsonMarkup), "reply_markup");
+        if (message.reply_markup is not null)
+        {
+            result.Add(new("reply_markup",
+                JsonSerializer.Serialize(message.reply_markup, TelegramJsonContext.Default.ReplyMarkup)));
         }
 
-        // Определение метода API
-        string action = fileType switch {
+        return result;
+    }
+
+    private static void AddParseMode(List<KeyValuePair<string, string>> fields, string? parseMode)
+    {
+        // SendM defaults to HTML. An explicit null or empty string requests plain text.
+        if (!string.IsNullOrWhiteSpace(parseMode))
+            fields.Add(new("parse_mode", parseMode));
+    }
+
+    private async Task<SendMessageResponseRoot?> SendMediaAsync(
+        SendM message, List<KeyValuePair<string, string>> fields,
+        bool hasFileId, CancellationToken cancellationToken)
+    {
+        var source = hasFileId ? message.file_id! : message.file_url!;
+        Uri? uri = null;
+        var isRemote = !hasFileId &&
+            Uri.TryCreate(source, UriKind.Absolute, out uri) &&
+            (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp);
+
+        if (!hasFileId && !isRemote && source.Contains("://", StringComparison.Ordinal))
+        {
+            logger?.LogWarning("Telegram send: unsupported media URL scheme.");
+            return null;
+        }
+
+        if (isRemote && !string.IsNullOrEmpty(uri!.UserInfo))
+        {
+            logger?.LogWarning("Telegram send: embedded URL credentials are not supported.");
+            return null;
+        }
+
+        // For HTTP URLs infer the extension from the path, not the query or fragment.
+        var fileType = string.IsNullOrWhiteSpace(message.file_type)
+            ? hasFileId ? null : InferMediaType(isRemote ? uri!.AbsolutePath : source)
+            : message.file_type.Trim().ToLowerInvariant();
+
+        var method = fileType switch
+        {
             "photo" => "sendPhoto",
             "video" => "sendVideo",
             "audio" => "sendAudio",
-            _ => throw new NotSupportedException()
+            "document" => "sendDocument",
+            _ => null
         };
 
-        return await SendPostRequestAsync<string>($"{UrlRoot}/{action}?chat_id={message.chat}", form);
+        if (method is null)
+        {
+            logger?.LogWarning("Telegram send: unsupported or missing file_type.");
+            return null;
+        }
+
+        if (!string.IsNullOrEmpty(message.text))
+        {
+            fields.Add(new("caption", message.text));
+            AddParseMode(fields, message.parse_mode);
+        }
+
+        if (isRemote || hasFileId)
+        {
+            // Telegram fetches URLs itself. No HTTP download on the application server;
+            // file IDs reuse an upload already held by Telegram.
+            fields.Add(new(fileType!, source));
+            using var content = new FormUrlEncodedContent(fields);
+            return await SendAsync(method, content, TelegramJsonContext.Default.SendMessageResponseRoot,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        // Only trusted, local filesystem paths may reach here.
+        using var file = new FileStream(
+            source, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 64 * 1024, options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        // Current limits of the hosted Bot API for multipart uploads.
+        var maxBytes = fileType == "photo" ? 10L * 1024 * 1024 : 50L * 1024 * 1024;
+        if (file.Length == 0 || file.Length > maxBytes)
+        {
+            logger?.LogWarning("Telegram send: local media is empty or exceeds the upload size limit.");
+            return null;
+        }
+
+        using var form = new MultipartFormDataContent();
+        foreach (var field in fields)
+            form.Add(new StringContent(field.Value), field.Key);
+
+        using var streamContent = new StreamContent(file);
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        form.Add(streamContent, fileType!, Path.GetFileName(source));
+
+        return await SendAsync(method, form, TelegramJsonContext.Default.SendMessageResponseRoot,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Sends a GET request and deserializes the response.
-    /// </summary>
-    /// <typeparam name="T">The type of the expected response.</typeparam>
-    /// <param name="url">The URL of the GET request.</param>
-    /// <returns>The deserialized response, or default if the request fails.</returns>
-    async Task<T?> SendGetRequestAsync<T>(string url) {
-        var mn = $"{nameof(SendGetRequestAsync)}()";
-        try {
-            var response = await httpClient.GetAsync(url).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode)
-                return JsonSerializer.Deserialize<T>(await response.Content.ReadAsStringAsync());
-            logger?.LogError($"{mn} Request failed with status code: {response.StatusCode}. url: " + url);
-        } catch (Exception ex) { logger?.LogError(ex, $"{mn} Error during GET request"); }
-        return default;
-    }
+    private static string? InferMediaType(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" or ".png" => "photo",
+            ".mp4" => "video",
+            ".mp3" or ".m4a" => "audio",
+            ".pdf" or ".zip" or ".wav" => "document",
+            _ => null
+        };
 
-    /// <summary>
-    /// Sends a POST request with content and deserializes the response.
-    /// </summary>
-    /// <typeparam name="T">The type of the expected response.</typeparam>
-    /// <param name="url">The URL of the POST request.</param>
-    /// <param name="content">The HTTP content to send.</param>
-    /// <returns>The deserialized response, or default if the request fails.</returns>
-    private async Task<T?> SendPostRequestAsync<T>(string url, HttpContent content) {
-        var mn = $"{nameof(SendPostRequestAsync)}()";
-        try {
-            var response = await httpClient.PostAsync(url, content).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode)
-                return JsonSerializer.Deserialize<T>(await response.Content.ReadAsStringAsync());
-            logger?.LogError($"{mn} Request failed with status code: {response.IsSuccessStatusCode}", response.StatusCode);
-        } catch (Exception ex) { logger?.LogError(ex, $"{mn} Error during POST request"); }
+    private static bool HasSuccessResult(ApiResponse response) => response switch
+    {
+        SendMessageResponseRoot send => send.result is not null,
+        UpdateRoot updates => updates.result is not null,
+        DeleteMessageRoot delete => delete.result,
+        _ => false
+    };
 
-        return default;
+    private async Task<T?> SendAsync<T>(
+        string method, HttpContent content, JsonTypeInfo<T> responseType,
+        CancellationToken cancellationToken) where T : ApiResponse
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Create a lightweight HttpClient per operation: IHttpClientFactory pools handlers
+            // and can rotate them even if this Api instance is a singleton.
+            using var client = httpClientFactory.CreateClient(HttpClientName);
+
+            // Telegram responses are small. Bound buffering (including long-poll updates).
+            client.MaxResponseContentBufferSize = 8L * 1024 * 1024;
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{urlRoot}/{method}")
+            {
+                Content = content
+            };
+
+            // ResponseContentRead keeps the configured HTTP timeout applicable to the body too.
+            using var response = await client.SendAsync(
+                request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+
+            using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            var result = await JsonSerializer.DeserializeAsync(stream, responseType, cancellationToken).ConfigureAwait(false);
+
+            if (result is null || (result.ok && (!response.IsSuccessStatusCode || !HasSuccessResult(result))))
+            {
+                logger?.LogWarning("Telegram {Method}: invalid API response (HTTP {StatusCode}).",
+                    method, (int)response.StatusCode);
+                return null;
+            }
+
+            if (!response.IsSuccessStatusCode || !result.ok)
+            {
+                // Never write the URL, token, body, description or exception message to logs.
+                logger?.LogWarning(
+                    "Telegram {Method} failed: HTTP {StatusCode}, API error {ErrorCode}, retry_after {RetryAfter}.",
+                    method, (int)response.StatusCode, result.error_code, result.parameters?.retry_after);
+            }
+
+            // In particular, preserve Telegram's 429 response parameters for the caller.
+            // Do not automatically retry: a send can have succeeded before a timeout.
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            logger?.LogWarning("Telegram {Method}: HTTP request timed out or was canceled internally.", method);
+            return null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException
+            or InvalidOperationException or NotSupportedException)
+        {
+            logger?.LogWarning("Telegram {Method}: request or response failed ({ErrorType}).",
+                method, ex.GetType().Name);
+            return null;
+        }
     }
 }

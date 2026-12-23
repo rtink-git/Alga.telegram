@@ -1,2 +1,6 @@
 namespace Alga.telegram.Models;
-public class UpdateRoot { public bool ok { get; set; } public List<UpdateResult>? result { get; set; } }
+
+public class UpdateRoot : ApiResponse
+{
+    public List<UpdateResult>? result { get; set; }
+}
